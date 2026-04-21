@@ -1,0 +1,515 @@
+import React, { useState, useEffect, useCallback } from "react";
+import { VocalPanel } from "./components/VocalPanel";
+import { DrumPanel } from "./components/DrumPanel";
+import { InterplayPanel } from "./components/InterplayPanel";
+import { AnalysisResult } from "./types";
+import { Loader2, Upload, AlertCircle, Terminal, Share2, Disc, Music, Library, Zap, History, Mic2, Drum } from "lucide-react";
+import { motion, AnimatePresence } from "motion/react";
+import { clsx, type ClassValue } from "clsx";
+import { twMerge } from "tailwind-merge";
+import { mapAnalysisToIntelligence } from "./services/intelligenceService";
+
+function cn(...inputs: ClassValue[]) {
+  return twMerge(clsx(inputs));
+}
+
+export default function App() {
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<AnalysisResult | null>(null);
+  const [sessionStems, setSessionStems] = useState<{ vocal: Blob | null, drum: Blob | null }>({ vocal: null, drum: null });
+  const [uploadMode, setUploadMode] = useState<'stems' | 'full'>('stems');
+  const [history, setHistory] = useState<any[]>([]);
+  const [showHistory, setShowHistory] = useState(false);
+  const [historyPage, setHistoryPage] = useState(1);
+
+  const fetchHistory = useCallback(async (page: number = 1) => {
+    try {
+      const resp = await fetch(`/api/storage/history?page=${page}&limit=50`);
+      const data = await resp.json();
+      setHistory(data);
+      setHistoryPage(page);
+    } catch (e) {
+      console.error("Failed to fetch history:", e);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (showHistory) fetchHistory(historyPage);
+  }, [showHistory, fetchHistory, historyPage]);
+
+  const handleAnalysis = useCallback(async (vocalBlob: Blob, drumBlob: Blob) => {
+    setLoading(true);
+    setError(null);
+    setSessionStems({ vocal: vocalBlob, drum: drumBlob });
+    try {
+      console.log("Initiating analysis pipeline with stems...");
+      const formData = new FormData();
+      formData.append("vocal_file", vocalBlob, "vocal.wav");
+      formData.append("drum_file", drumBlob, "drum.wav");
+
+      const response = await fetch("/api/analyze/full", {
+        method: "POST",
+        body: formData,
+      });
+
+      if (!response.ok) {
+        const errData = await response.json().catch(() => ({}));
+        throw new Error(errData.error || "Analysis engine failed to process signal transients.");
+      }
+
+      const rawData = await response.json();
+      console.log("Raw analysis data received, mapping to intelligence layer...");
+      
+      const finalResult = await mapAnalysisToIntelligence(rawData);
+      setResult(finalResult);
+
+      // Deep Archive Protocol
+      try {
+        const archiveKey = `track_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`;
+        const storageData = new FormData();
+        storageData.append("id", archiveKey);
+        storageData.append("result", JSON.stringify(finalResult));
+        storageData.append("timestamp", Date.now().toString());
+        storageData.append("vocal", vocalBlob, "vocal.wav");
+        storageData.append("drum", drumBlob, "drum.wav");
+
+        await fetch("/api/storage/save", { method: "POST", body: storageData });
+        console.log("Session archived successfully in Cloudflare.");
+      } catch (e) {
+        console.error("Archive persistence failure:", e);
+      }
+
+    } catch (err: any) {
+      console.error("Pipeline Failure:", err);
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const handleDrumForgeHandoff = useCallback(async () => {
+    if (!sessionStems.drum || !result?.drum) return;
+    
+    setLoading(true);
+    try {
+      const formData = new FormData();
+      formData.append("file", sessionStems.drum, "drum_stem.wav");
+      
+      // Inject RhythmForge Metrics to prime the MIDI engine
+      formData.append("bpm", result.drum.bpm.toString());
+      formData.append("groove_type", result.drum.groove_type);
+      formData.append("swing_ratio", result.drum.swing_ratio.toString());
+
+      const response = await fetch("/api/transcribe", {
+        method: "POST",
+        body: formData,
+      });
+
+      if (!response.ok) {
+        throw new Error("DrumForge integration failed.");
+      }
+
+      const midiData = await response.json();
+      console.log("DrumForge Handoff Successful:", midiData);
+      
+      // Automatic MIDI Asset Trigger
+      if (midiData.midi_url || midiData.url) {
+        const link = document.createElement('a');
+        link.href = midiData.midi_url || midiData.url;
+        link.download = `rhythmforge_drums_${Date.now()}.mid`;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+      }
+      
+      // Redirect to the main engine UI for manual refinement
+      window.open("https://ryanrealaf-drumforge.hf.space", "_blank");
+    } catch (err: any) {
+      setError("DrumForge Handoff Failed: " + err.message);
+    } finally {
+      setLoading(false);
+    }
+  }, [sessionStems.drum, result]);
+
+  // Listen for signal handoff from StemForge
+  useEffect(() => {
+    const handleMessage = async (event: MessageEvent) => {
+      // Origin whitelist
+      const allowedOrigins = [
+        "https://ryanrealaf-stemforge.hf.space",
+        "https://huggingface.co",
+        window.location.origin,
+      ];
+
+      if (!allowedOrigins.some(origin => event.origin.startsWith(origin))) return;
+
+      if (event.data?.type === "STEM_FORGE_HANDOFF") {
+        await handleAnalysis(event.data.vocalBlob, event.data.drumBlob);
+      }
+    };
+
+    window.addEventListener("message", handleMessage);
+    return () => window.removeEventListener("message", handleMessage);
+  }, [handleAnalysis]);
+
+  const handleManualUpload = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setLoading(true);
+    setError(null);
+
+    const formData = new FormData(e.currentTarget);
+    
+    try {
+      let vocalBlob: Blob;
+      let drumBlob: Blob;
+
+      if (uploadMode === 'full') {
+        const fullTrack = formData.get('file') as File;
+        if (!fullTrack) throw new Error("Full track signal missing.");
+        
+        const sepFormData = new FormData();
+        sepFormData.append('file', fullTrack);
+        
+        const sepRes = await fetch("/api/separate", {
+          method: 'POST',
+          body: sepFormData
+        });
+        
+        if (!sepRes.ok) throw new Error("Separation engine offline.");
+        const stems = await sepRes.json();
+        
+        // Use proxy to get blobs if needed, but assuming direct URLs work for fetch
+        vocalBlob = await fetch(stems.vocals).then(r => r.blob());
+        drumBlob = await fetch(stems.drums).then(r => r.blob());
+      } else {
+        const vocal = formData.get("vocal") as File;
+        const drum = formData.get("drum") as File;
+        if (!vocal || !drum) throw new Error("Both stems required for interplay analysis.");
+        vocalBlob = vocal;
+        drumBlob = drum;
+      }
+
+      await handleAnalysis(vocalBlob, drumBlob);
+    } catch (err: any) {
+      setError(err.message || "Manual signal processing failed.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen flex flex-col selection:bg-accent/30 selection:text-accent">
+      {/* Header */}
+      <header className="h-[54px] border-b border-line flex items-center justify-between px-6 bg-bg sticky top-0 z-50">
+        <div className="flex items-center gap-4">
+          <span className="mono text-sm font-bold uppercase text-white">RHYTHM<span className="text-accent">FORGE</span> <span className="text-[10px] text-text-dim ml-1">v1.0.4</span></span>
+          <span className="bg-accent/10 border border-accent text-accent px-2 py-0.5 rounded text-[10px] font-bold uppercase mono tracking-widest">
+            {result ? "Signal Online" : "Crystal Clear Engine"}
+          </span>
+        </div>
+        <div className="flex items-center gap-4">
+          <div className="flex items-center gap-3">
+             <button 
+                onClick={() => setShowHistory(!showHistory)}
+                className={cn(
+                  "px-3 py-1.5 border border-line rounded flex items-center gap-2 mono text-[9px] uppercase font-bold transition-all",
+                  showHistory ? "bg-accent text-white border-accent" : "text-text-dim hover:text-white"
+                )}
+             >
+                <Library size={12} />
+                Library
+             </button>
+             <div className="w-[1px] h-4 bg-line hidden md:block"></div>
+             <div className="mono text-[10px] text-text-dim uppercase tracking-wider hidden lg:block">
+                PROJECT: <span className="text-text-main">SIGNAL_STREAM_{new Date().getTime().toString().slice(-4)}.WAV</span> | ORIGIN: <span className="text-success font-bold">VERIFIED</span>
+             </div>
+          </div>
+          <button 
+            onClick={() => { setResult(null); setError(null); }}
+            className="p-1.5 hover:bg-white/5 rounded text-text-dim transition-colors"
+          >
+            <Terminal className="w-4 h-4" />
+          </button>
+        </div>
+      </header>
+
+      {/* History Slide-over */}
+      <AnimatePresence>
+        {showHistory && (
+          <motion.div 
+            initial={{ x: '100%' }}
+            animate={{ x: 0 }}
+            exit={{ x: '100%' }}
+            transition={{ type: 'spring', damping: 25, stiffness: 200 }}
+            className="fixed right-0 top-[54px] bottom-0 w-80 bg-panel-bg border-l border-line z-[60] p-6 flex flex-col gap-6 shadow-[0_0_50px_rgba(0,0,0,0.5)]"
+          >
+            <div className="flex justify-between items-center mb-2">
+              <div className="flex items-center gap-2">
+                 <History size={14} className="text-accent" />
+                 <h3 className="mono text-xs font-bold uppercase tracking-widest text-accent">Analysis History</h3>
+              </div>
+              <button onClick={() => setShowHistory(false)} className="text-text-dim hover:text-white">
+                <Zap size={14} />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto space-y-3 pr-2 scrollbar-hide">
+              {history.length === 0 ? (
+                <div className="flex flex-col items-center justify-center py-20 opacity-20 mono text-[10px] uppercase text-center gap-4">
+                  <Library className="w-8 h-8" />
+                  <span>R2 BUCKET EMPTY</span>
+                </div>
+              ) : (
+                history.map((record, i) => (
+                  <button 
+                    key={i}
+                    onClick={() => { setResult(record.result); setShowHistory(false); }}
+                    className="w-full text-left p-3 border border-line bg-bg/50 hover:bg-accent/5 hover:border-accent/40 transition-all group relative overflow-hidden"
+                  >
+                    <div className="flex justify-between items-start mb-1">
+                      <span className="mono text-[9px] text-accent/60 group-hover:text-accent transition-colors">#{record.id.split('_').slice(1, -1).join('_') || record.id}</span>
+                      <span className="mono text-[9px] text-text-dim">{new Date(record.timestamp).toLocaleDateString()}</span>
+                    </div>
+                    <div className="text-xs font-bold uppercase truncate text-text-main group-hover:text-white transition-colors">{record.result.vocal.flow_pattern}</div>
+                    <div className="flex gap-2 mt-3 p-1.5 bg-black/30 rounded border border-white/5">
+                      <span className="text-[8px] mono px-1.5 py-0.5 border border-vocal/30 text-vocal bg-vocal/5">{record.result.drum.bpm} BPM</span>
+                      <span className="text-[8px] mono px-1.5 py-0.5 border border-accent/20 text-accent bg-accent/5">PKT {record.result.interplay.pocket_score}</span>
+                    </div>
+
+                    {/* Quick Playback Controls */}
+                    {record.urls && (
+                      <div className="flex gap-2 mt-3 pt-3 border-t border-white/5">
+                        <button 
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const audio = new Audio(record.urls.vocal);
+                            audio.play();
+                          }}
+                          className="flex-1 flex items-center justify-center gap-1.5 py-1.5 bg-vocal/10 hover:bg-vocal/20 text-vocal border border-vocal/20 rounded text-[9px] mono uppercase font-bold transition-all"
+                        >
+                          <Mic2 size={10} /> Vocal
+                        </button>
+                        <button 
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const audio = new Audio(record.urls.drum);
+                            audio.play();
+                          }}
+                          className="flex-1 flex items-center justify-center gap-1.5 py-1.5 bg-drums/10 hover:bg-drums/20 text-drums border border-drums/20 rounded text-[9px] mono uppercase font-bold transition-all"
+                        >
+                          <Drum size={10} /> Drum
+                        </button>
+                      </div>
+                    )}
+                  </button>
+                ))
+              )}
+            </div>
+            
+            {/* Pagination HUD (Bolt Style) */}
+            {history.length > 0 && (
+              <div className="pt-4 border-t border-line flex justify-between items-center bg-panel-bg/80 backdrop-blur sticky bottom-0">
+                <button 
+                  disabled={historyPage === 1}
+                  onClick={() => setHistoryPage(p => Math.max(1, p - 1))}
+                  className="px-3 py-1 border border-line mono text-[9px] uppercase hover:bg-accent/10 disabled:opacity-20 transition-all font-bold"
+                >
+                  Prev
+                </button>
+                <span className="mono text-[9px] text-accent font-bold uppercase tracking-widest">Index Page {historyPage}</span>
+                <button 
+                  onClick={() => setHistoryPage(p => p + 1)}
+                  className="px-3 py-1 border border-line mono text-[9px] uppercase hover:bg-accent/10 transition-all font-bold"
+                >
+                  Next
+                </button>
+              </div>
+            )}
+
+            <div className="pt-2">
+               <div className="text-[8px] mono text-accent/40 uppercase tracking-tighter">Status: Connected to Cloudflare R2/KV Archive</div>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      <main className="flex-1 flex flex-col">
+        {!result ? (
+          <div className="flex-1 flex flex-col items-center justify-center p-6 bg-bg">
+            <AnimatePresence mode="wait">
+              {loading ? (
+                <motion.div 
+                  initial={{ opacity: 0, scale: 0.95 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  exit={{ opacity: 0, scale: 1.05 }}
+                  className="flex flex-col items-center gap-6 max-w-sm text-center"
+                >
+                  <div className="relative">
+                    <Loader2 className="w-12 h-12 text-accent animate-spin" />
+                    <motion.div 
+                      animate={{ scale: [1, 1.2, 1], opacity: [0.1, 0.2, 0.1] }}
+                      transition={{ duration: 2, repeat: Infinity }}
+                      className="absolute inset-0 bg-accent blur-3xl rounded-full"
+                    />
+                  </div>
+                  <div>
+                    <h3 className="text-lg font-bold mono uppercase tracking-tight mb-2">Analyzing Signal...</h3>
+                    <p className="text-text-dim text-sm leading-relaxed">
+                      Deconstructing flow patterns and extracting rhythmic transients from vocal and drum stems.
+                    </p>
+                  </div>
+                </motion.div>
+              ) : (
+                <motion.div 
+                  initial={{ opacity: 0, y: 10 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  className="w-full max-w-xl flex flex-col gap-8"
+                >
+                   <div className="text-center space-y-2">
+                     <h2 className="text-4xl font-bold tracking-tighter">Signal Input Required</h2>
+                     <p className="text-text-dim">Upload stems manually or send from <span className="text-accent font-medium">StemForge</span>.</p>
+                   </div>
+
+                   <div className="flex justify-center mb-2">
+                     <div className="bg-panel-bg border border-line rounded-lg p-1 flex gap-1">
+                        <button 
+                          onClick={() => setUploadMode('stems')}
+                          className={cn(
+                            "px-4 py-1.5 rounded text-[10px] mono uppercase font-bold transition-all",
+                            uploadMode === 'stems' ? "bg-accent text-white" : "text-text-dim hover:text-text-main"
+                          )}
+                        >
+                          Stem Pair
+                        </button>
+                        <button 
+                          onClick={() => setUploadMode('full')}
+                          className={cn(
+                            "px-4 py-1.5 rounded text-[10px] mono uppercase font-bold transition-all",
+                            uploadMode === 'full' ? "bg-accent text-white" : "text-text-dim hover:text-text-main"
+                          )}
+                        >
+                          Full Mix
+                        </button>
+                     </div>
+                   </div>
+
+                   <form onSubmit={handleManualUpload} className="grid gap-6 p-8 bg-panel-bg border border-line rounded-2xl shadow-2xl relative overflow-hidden">
+                      {uploadMode === 'stems' ? (
+                        <div className="grid grid-cols-2 gap-4">
+                          <div className="space-y-2">
+                            <label className="text-[10px] mono uppercase tracking-widest text-text-dim">Vocal Stem</label>
+                            <input 
+                              name="vocal"
+                              type="file" 
+                              accept="audio/*"
+                              className="w-full text-xs mono file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-[10px] file:mono file:uppercase file:font-semibold file:bg-vocal/10 file:text-vocal hover:file:bg-vocal/20 transition-colors cursor-pointer"
+                            />
+                          </div>
+                          <div className="space-y-2">
+                            <label className="text-[10px] mono uppercase tracking-widest text-text-dim">Drum Stem</label>
+                            <input 
+                              name="drum"
+                              type="file" 
+                              accept="audio/*"
+                              className="w-full text-xs mono file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-[10px] file:mono file:uppercase file:font-semibold file:bg-drums/10 file:text-drums hover:file:bg-drums/20 transition-colors cursor-pointer"
+                            />
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                           <label className="text-[10px] mono uppercase tracking-widest text-text-dim">Full Mixed Track</label>
+                           <div className="relative group">
+                              <input 
+                                name="file"
+                                type="file" 
+                                accept="audio/*"
+                                className="hidden"
+                                id="full-mix-upload"
+                              />
+                              <label 
+                                htmlFor="full-mix-upload"
+                                className="w-full border-2 border-dashed border-line rounded-xl p-10 flex flex-col items-center justify-center gap-4 hover:border-accent hover:bg-accent/5 transition-all cursor-pointer"
+                              >
+                                <Disc className="w-10 h-10 text-text-dim group-hover:text-accent group-hover:animate-spin-slow" />
+                                <div className="text-center">
+                                  <p className="text-sm font-bold uppercase tracking-tight">Signal Input</p>
+                                  <p className="text-[10px] text-text-dim mono">Drop .wav or .mp3 here</p>
+                                </div>
+                              </label>
+                           </div>
+                        </div>
+                      )}
+
+                      <button 
+                        type="submit"
+                        className="w-full py-3 bg-white text-black font-bold mono uppercase text-xs tracking-widest rounded-xl hover:bg-accent hover:text-white transition-all duration-300"
+                      >
+                        {uploadMode === 'full' ? 'Separate & Analyze' : 'Initiate Full Analysis'}
+                      </button>
+
+                      {error && (
+                        <div className="flex items-center gap-3 p-3 bg-red-500/10 border border-red-500/20 rounded-lg text-red-500 text-xs mono">
+                           <AlertCircle className="w-4 h-4 shrink-0" />
+                           {error}
+                        </div>
+                      )}
+
+                      <div className="flex items-center gap-4 py-4 px-6 bg-white/[0.02] border border-white/5 rounded-xl">
+                        <Share2 className="w-5 h-5 text-accent" />
+                        <div>
+                          <p className="text-xs font-bold text-white uppercase tracking-tight">Signal Listener Active</p>
+                          <p className="text-[10px] text-text-dim mono">Waiting for postMessage from trusted origins.</p>
+                        </div>
+                      </div>
+                   </form>
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </div>
+        ) : (
+          <div className="flex-1 grid grid-cols-1 lg:grid-cols-[260px_1fr_260px] h-full overflow-hidden">
+             <motion.div 
+               initial={{ x: -20, opacity: 0 }}
+               animate={{ x: 0, opacity: 1 }}
+               transition={{ duration: 0.5, delay: 0.1 }}
+               className="border-r border-line"
+             >
+               <VocalPanel data={result.vocal} />
+             </motion.div>
+
+             <motion.div 
+               initial={{ y: 20, opacity: 0 }}
+               animate={{ y: 0, opacity: 1 }}
+               transition={{ duration: 0.5, delay: 0 }}
+             >
+               <InterplayPanel data={result.interplay} analysis={result} />
+             </motion.div>
+
+             <motion.div 
+               initial={{ x: 20, opacity: 0 }}
+               animate={{ x: 0, opacity: 1 }}
+               transition={{ duration: 0.5, delay: 0.1 }}
+               className="border-l border-line"
+             >
+               <DrumPanel data={result.drum} onHandoff={handleDrumForgeHandoff} />
+             </motion.div>
+          </div>
+        )}
+      </main>
+
+      {/* Footer */}
+      <footer className="h-10 border-t border-white/5 flex items-center justify-between px-6 bg-s1/50 backdrop-blur-sm text-[9px] mono uppercase tracking-[0.2em] text-text-dim">
+        <div className="flex gap-4">
+          <span>Processing Engine: FASTAPI/WHISPER-S</span>
+          <span className="text-white/10">|</span>
+          <span>BWB.2024</span>
+        </div>
+        <div className="flex gap-6">
+          <a href="#" className="hover:text-white transition-colors">Documentation</a>
+          <a href="#" className="hover:text-white transition-colors">Signal Logic</a>
+          <a href="#" className="hover:text-white transition-colors">DrumForge MIDI</a>
+        </div>
+      </footer>
+    </div>
+  );
+}

@@ -1,0 +1,56 @@
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600;700&family=IBM+Plex+Sans:wght@300;400;500;700&display=swap');
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-bg: #0A0A0A;
+  --color-panel-bg: #111111;
+  --color-accent: #A855F7;
+  --color-text-main: #E0E0E0;
+  --color-text-dim: #707070;
+  --color-line: #222222;
+  --color-success: #10B981;
+  --color-vocal: #06B6D4;
+  --color-drums: #F59E0B;
+}
+
+@layer base {
+  body {
+    @apply bg-bg text-text-main font-sans antialiased;
+  }
+}
+
+@layer components {
+  .mono { font-family: var(--font-mono); font-size: 11px; letter-spacing: 0.02em; }
+  
+  .section-title {
+    @apply text-[10px] uppercase text-text-dim mb-3 flex items-center gap-2 font-mono font-bold;
+  }
+  .section-title::after {
+    content: "";
+    @apply flex-1 h-[1px] bg-line;
+  }
+
+  .metric-row {
+    @apply flex justify-between items-baseline mb-2;
+  }
+  
+  .metric-val {
+    @apply text-text-main font-medium;
+  }
+
+  .bar-chart {
+    @apply h-1 w-full bg-line rounded-full overflow-hidden mb-3;
+  }
+
+  .scrollbar-hide::-webkit-scrollbar {
+    display: none;
+  }
+  .scrollbar-hide {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+}
+
