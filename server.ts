@@ -33,6 +33,22 @@ async function startServer() {
 
   const BUCKET = process.env.R2_BUCKET_NAME;
 
+
+const isAllowedStemUrl = (value: string) => {
+  try {
+    const target = new URL(value);
+    const host = target.hostname.toLowerCase();
+    return host.endsWith('.hf.space') || host === 'huggingface.co' || host.endsWith('.huggingface.co');
+  } catch {
+    return false;
+  }
+};
+
+const pickStemUrls = (payload: any) => ({
+  vocal: payload?.vocals || payload?.vocal || payload?.vocal_url || payload?.vocals_url,
+  drum: payload?.drums || payload?.drum || payload?.drum_url || payload?.drums_url,
+});
+
   app.use(express.json({ limit: '50mb' }));
 
   // Helper: Upload to R2
@@ -296,6 +312,29 @@ async function startServer() {
     }
   });
 
+
+  app.get("/api/stem-audio", async (req, res) => {
+    try {
+      const targetUrl = String(req.query.url || "");
+      if (!targetUrl || !isAllowedStemUrl(targetUrl)) {
+        return res.status(400).json({ error: "Invalid stem URL" });
+      }
+
+      const response = await axios.get<ArrayBuffer>(targetUrl, {
+        responseType: "arraybuffer",
+        timeout: 60000,
+      });
+
+      const contentType = response.headers["content-type"] || "audio/wav";
+      res.setHeader("Content-Type", contentType);
+      res.setHeader("Cache-Control", "public, max-age=3600");
+      res.send(Buffer.from(response.data));
+    } catch (error: any) {
+      console.error("Stem audio proxy error:", error.response?.data || error.message);
+      res.status(502).json({ error: "Unable to fetch stem audio" });
+    }
+  });
+
   // API Route: Separate (Proxy for StemForge)
   app.post("/api/separate", upload.single('file'), async (req: any, res: Response) => {
     try {
@@ -312,8 +351,17 @@ async function startServer() {
         headers: { ...formData.getHeaders() }
       });
 
+      const stemPayload = response.data || {};
+      const { vocal, drum } = pickStemUrls(stemPayload);
+      const host = `${req.protocol}://${req.get("host")}`;
+      const withProxyUrls = {
+        ...stemPayload,
+        vocals: vocal && isAllowedStemUrl(vocal) ? `${host}/api/stem-audio?url=${encodeURIComponent(vocal)}` : vocal,
+        drums: drum && isAllowedStemUrl(drum) ? `${host}/api/stem-audio?url=${encodeURIComponent(drum)}` : drum,
+      };
+
       console.log("Separation successful, stems received.");
-      res.json(response.data);
+      res.json(withProxyUrls);
     } catch (error: any) {
       console.error("Separation Engine Error:", error.response?.data || error.message);
       res.status(500).json({ error: "Separation engine failure: " + (error.response?.data?.detail || error.message) });

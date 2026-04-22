@@ -24,6 +24,22 @@ const getR2Client = (env: Bindings) => new S3Client({
   },
 });
 
+const isAllowedStemUrl = (value?: string | null) => {
+  if (!value) return false;
+  try {
+    const target = new URL(value);
+    const host = target.hostname.toLowerCase();
+    return host.endsWith('.hf.space') || host === 'huggingface.co' || host.endsWith('.huggingface.co');
+  } catch {
+    return false;
+  }
+};
+
+const pickStemUrls = (payload: any) => ({
+  vocal: payload?.vocals || payload?.vocal || payload?.vocal_url || payload?.vocals_url,
+  drum: payload?.drums || payload?.drum || payload?.drum_url || payload?.drums_url,
+});
+
 // Storage: Save
 app.post('/storage/save', async (c) => {
   const env = c.env;
@@ -115,6 +131,31 @@ app.get('/storage/history', async (c) => {
   }
 });
 
+
+app.get('/stem-audio', async (c) => {
+  const targetUrl = c.req.query('url');
+  if (!isAllowedStemUrl(targetUrl)) {
+    return c.json({ error: 'Invalid stem URL' }, 400);
+  }
+
+  try {
+    const stemResponse = await fetch(targetUrl);
+    if (!stemResponse.ok || !stemResponse.body) {
+      return c.json({ error: 'Unable to fetch stem audio' }, 502);
+    }
+
+    return new Response(stemResponse.body, {
+      status: 200,
+      headers: {
+        'Content-Type': stemResponse.headers.get('content-type') || 'audio/wav',
+        'Cache-Control': 'public, max-age=3600',
+      }
+    });
+  } catch (error: any) {
+    return c.json({ error: error.message || 'Unable to fetch stem audio' }, 502);
+  }
+});
+
 // Proxies for Engine Hubs (using native fetch)
 const forwardToHub = async (url: string, formData: FormData) => {
   const resp = await fetch(url, {
@@ -127,7 +168,17 @@ const forwardToHub = async (url: string, formData: FormData) => {
 app.post('/separate', async (c) => {
   const formData = await c.req.formData();
   const resp = await forwardToHub("https://ryanrealaf-stemforge.hf.space/separate", formData);
-  return c.json(await resp.json(), resp.status as any);
+  const payload = await resp.json();
+
+  const { vocal, drum } = pickStemUrls(payload);
+  const baseUrl = new URL(c.req.url).origin;
+  const withProxyUrls = {
+    ...payload,
+    vocals: isAllowedStemUrl(vocal) ? `${baseUrl}/api/stem-audio?url=${encodeURIComponent(vocal!)}` : vocal,
+    drums: isAllowedStemUrl(drum) ? `${baseUrl}/api/stem-audio?url=${encodeURIComponent(drum!)}` : drum,
+  };
+
+  return c.json(withProxyUrls, resp.status as any);
 });
 
 app.post('/analyze/full', async (c) => {
