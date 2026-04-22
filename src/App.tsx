@@ -7,7 +7,6 @@ import { Loader2, Upload, AlertCircle, Terminal, Share2, Disc, Music, Library, Z
 import { motion, AnimatePresence } from "motion/react";
 import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
-import { mapAnalysisToIntelligence } from "./services/intelligenceService";
 
 function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -61,7 +60,15 @@ export default function App() {
       const rawData = await response.json();
       console.log("Raw analysis data received, mapping to intelligence layer...");
       
-      const finalResult = await mapAnalysisToIntelligence(rawData);
+      const intelRes = await fetch("/api/intelligence", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rawData })
+      });
+
+      if (!intelRes.ok) throw new Error("Intelligence engine mapping failed.");
+      
+      const finalResult = await intelRes.json();
       setResult(finalResult);
 
       // Deep Archive Protocol
