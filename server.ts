@@ -17,6 +17,24 @@ const upload = multer({
 import { S3Client, PutObjectCommand, ListObjectsV2Command, GetObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 
+type MidiInstrument = 'drum' | 'piano' | 'guitar';
+
+const MIDI_ENGINE_ENDPOINTS: Record<MidiInstrument, string> = {
+  drum: 'https://ryanrealaf-drumforge.hf.space/transcribe',
+  piano: 'https://ryanrealaf-pianoforge.hf.space/transcribe',
+  guitar: 'https://ryanrealaf-guitarforge.hf.space/transcribe',
+};
+
+const getMidiEndpoint = (instrument: MidiInstrument) => {
+  const overrideKey = `${instrument.toUpperCase()}_MIDI_ENDPOINT`;
+  return process.env[overrideKey] || MIDI_ENGINE_ENDPOINTS[instrument];
+};
+
+const parseMidiInstrument = (value?: string): MidiInstrument | null => {
+  if (value === 'drum' || value === 'piano' || value === 'guitar') return value;
+  return null;
+};
+
 async function startServer() {
   const app = express();
   const PORT = 3000;
@@ -325,7 +343,7 @@ const pickStemUrls = (payload: any) => ({
         timeout: 60000,
       });
 
-      const contentType = response.headers["content-type"] || "audio/wav";
+      const contentType = String(response.headers["content-type"] || "audio/wav");
       res.setHeader("Content-Type", contentType);
       res.setHeader("Cache-Control", "public, max-age=3600");
       res.send(Buffer.from(response.data));
@@ -422,34 +440,45 @@ const pickStemUrls = (payload: any) => ({
     }
   });
 
-  // API Route: Transcribe Drums (Proxy for DrumForge)
-  app.post("/api/transcribe", upload.single('file'), async (req: any, res: Response) => {
+  const handleMidiTranscription = (instrument: MidiInstrument) => async (req: any, res: Response) => {
     try {
-      if (!req.file) return res.status(400).json({ error: "No drum signal provided" });
+      if (!req.file) return res.status(400).json({ error: `No ${instrument} signal provided` });
 
       const formData = new FormData();
       formData.append('file', req.file.buffer, {
         filename: req.file.originalname,
         contentType: req.file.mimetype,
       });
+      formData.append('instrument', instrument);
 
       // Forward additional analysis metadata for MIDI priming
       if (req.body.bpm) formData.append('bpm', req.body.bpm);
       if (req.body.groove_type) formData.append('groove_type', req.body.groove_type);
       if (req.body.swing_ratio) formData.append('swing_ratio', req.body.swing_ratio);
 
-      console.log(`Forwarding transcription request to DrumForge for: ${req.file.originalname} (Primed with RhythmForge metadata)`);
-      const response = await axios.post("https://ryanrealaf-drumforge.hf.space/transcribe", formData, {
+      const endpoint = getMidiEndpoint(instrument);
+      console.log(`Forwarding ${instrument} transcription request for: ${req.file.originalname} (Primed with RhythmForge metadata)`);
+      const response = await axios.post(endpoint, formData, {
         headers: { ...formData.getHeaders() }
       });
 
-      console.log("Transcription successful, MIDI sequence generated.");
+      console.log(`${instrument} transcription successful, MIDI sequence generated.`);
       res.json(response.data);
     } catch (error: any) {
-      console.error("DrumForge Error:", error.response?.data || error.message);
-      res.status(500).json({ error: "DrumForge engine failure: " + (error.response?.data?.detail || error.message) });
+      console.error(`${instrument} MIDI engine error:`, error.response?.data || error.message);
+      res.status(500).json({ error: `${instrument} MIDI engine failure: ` + (error.response?.data?.detail || error.message) });
     }
+  };
+
+  // API Route: Transcribe instrument stems to MIDI.
+  app.post("/api/transcribe/:instrument", upload.single('file'), async (req: any, res: Response) => {
+    const instrument = parseMidiInstrument(req.params.instrument);
+    if (!instrument) return res.status(400).json({ error: "Unsupported MIDI instrument" });
+    return handleMidiTranscription(instrument)(req, res);
   });
+
+  // API Route: Legacy DrumForge alias.
+  app.post("/api/transcribe", upload.single('file'), handleMidiTranscription('drum'));
 
   // Vite middleware for development
   if (process.env.NODE_ENV !== "production") {
