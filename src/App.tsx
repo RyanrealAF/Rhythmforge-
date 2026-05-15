@@ -3,7 +3,7 @@ import { VocalPanel } from "./components/VocalPanel";
 import { DrumPanel } from "./components/DrumPanel";
 import { InterplayPanel } from "./components/InterplayPanel";
 import { AnalysisResult } from "./types";
-import { Loader2, Upload, AlertCircle, Terminal, Share2, Disc, Music, Library, Zap, History, Mic2, Drum } from "lucide-react";
+import { Loader2, AlertCircle, Terminal, Share2, Disc, Music, Library, Zap, History, Mic2, Drum, Piano, Guitar } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
@@ -16,7 +16,8 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<AnalysisResult | null>(null);
-  const [sessionStems, setSessionStems] = useState<{ vocal: Blob | null, drum: Blob | null }>({ vocal: null, drum: null });
+  const [sessionStems, setSessionStems] = useState<{ vocal: Blob | null, drum: Blob | null, piano: Blob | null, guitar: Blob | null }>({ vocal: null, drum: null, piano: null, guitar: null });
+  const [midiStatus, setMidiStatus] = useState<{ instrument: "drum" | "piano" | "guitar"; state: "idle" | "converting" | "done" | "error"; message?: string } | null>(null);
   const [uploadMode, setUploadMode] = useState<'stems' | 'full'>('stems');
   const [history, setHistory] = useState<any[]>([]);
   const [showHistory, setShowHistory] = useState(false);
@@ -37,10 +38,14 @@ export default function App() {
     if (showHistory) fetchHistory(historyPage);
   }, [showHistory, fetchHistory, historyPage]);
 
-  const handleAnalysis = useCallback(async (vocalBlob: Blob, drumBlob: Blob) => {
+  const handleAnalysis = useCallback(async (
+    vocalBlob: Blob,
+    drumBlob: Blob,
+    melodicStems: { piano?: Blob | null; guitar?: Blob | null } = {}
+  ) => {
     setLoading(true);
     setError(null);
-    setSessionStems({ vocal: vocalBlob, drum: drumBlob });
+    setSessionStems({ vocal: vocalBlob, drum: drumBlob, piano: melodicStems.piano || null, guitar: melodicStems.guitar || null });
     try {
       console.log("Initiating analysis pipeline with stems...");
       const formData = new FormData();
@@ -59,7 +64,7 @@ export default function App() {
 
       const rawData = await response.json();
       console.log("Raw analysis data received, mapping to intelligence layer...");
-      
+
       const intelRes = await fetch("/api/intelligence", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -67,7 +72,7 @@ export default function App() {
       });
 
       if (!intelRes.ok) throw new Error("Intelligence engine mapping failed.");
-      
+
       const finalResult = await intelRes.json();
       setResult(finalResult);
 
@@ -95,49 +100,67 @@ export default function App() {
     }
   }, []);
 
-  const handleDrumForgeHandoff = useCallback(async () => {
-    if (!sessionStems.drum || !result?.drum) return;
-    
-    setLoading(true);
+  const downloadMidiAsset = (midiData: any, instrument: "drum" | "piano" | "guitar") => {
+    const midiUrl = midiData.midi_url || midiData.url || midiData.download_url;
+    if (!midiUrl) return false;
+
+    const link = document.createElement('a');
+    link.href = midiUrl;
+    link.download = `rhythmforge_${instrument}_${Date.now()}.mid`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    return true;
+  };
+
+  const convertStemToMidi = useCallback(async (instrument: "drum" | "piano" | "guitar", stem: Blob | null) => {
+    if (!stem) {
+      setError(`${instrument.toUpperCase()} MIDI conversion requires an uploaded stem.`);
+      return;
+    }
+
+    setMidiStatus({ instrument, state: "converting", message: `Routing ${instrument} stem to MIDI engine...` });
+    setError(null);
+
     try {
       const formData = new FormData();
-      formData.append("file", sessionStems.drum, "drum_stem.wav");
-      
-      // Inject RhythmForge Metrics to prime the MIDI engine
-      formData.append("bpm", result.drum.bpm.toString());
-      formData.append("groove_type", result.drum.groove_type);
-      formData.append("swing_ratio", result.drum.swing_ratio.toString());
+      formData.append("file", stem, `${instrument}_stem.wav`);
+      formData.append("instrument", instrument);
 
-      const response = await fetch("/api/transcribe", {
+      if (result?.drum) {
+        formData.append("bpm", result.drum.bpm.toString());
+        formData.append("groove_type", result.drum.groove_type);
+        formData.append("swing_ratio", result.drum.swing_ratio.toString());
+      }
+
+      const response = await fetch(`/api/transcribe/${instrument}`, {
         method: "POST",
         body: formData,
       });
 
+      const midiData = await response.json().catch(() => ({}));
       if (!response.ok) {
-        throw new Error("DrumForge integration failed.");
+        throw new Error(midiData.error || `${instrument} MIDI conversion failed.`);
       }
 
-      const midiData = await response.json();
-      console.log("DrumForge Handoff Successful:", midiData);
-      
-      // Automatic MIDI Asset Trigger
-      if (midiData.midi_url || midiData.url) {
-        const link = document.createElement('a');
-        link.href = midiData.midi_url || midiData.url;
-        link.download = `rhythmforge_drums_${Date.now()}.mid`;
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-      }
-      
-      // Redirect to the main engine UI for manual refinement
-      window.open("https://ryanrealaf-drumforge.hf.space", "_blank");
+      console.log(`${instrument} MIDI conversion successful:`, midiData);
+      const downloaded = downloadMidiAsset(midiData, instrument);
+      setMidiStatus({
+        instrument,
+        state: "done",
+        message: downloaded ? `${instrument.toUpperCase()} MIDI downloaded.` : `${instrument.toUpperCase()} MIDI rendered by engine.`,
+      });
+      return midiData;
     } catch (err: any) {
-      setError("DrumForge Handoff Failed: " + err.message);
-    } finally {
-      setLoading(false);
+      setMidiStatus({ instrument, state: "error", message: err.message });
+      setError(`${instrument.toUpperCase()} MIDI Conversion Failed: ${err.message}`);
     }
-  }, [sessionStems.drum, result]);
+  }, [result]);
+
+  const handleDrumForgeHandoff = useCallback(async () => {
+    await convertStemToMidi("drum", sessionStems.drum);
+    window.open("https://ryanrealaf-drumforge.hf.space", "_blank");
+  }, [convertStemToMidi, sessionStems.drum]);
 
   // Listen for signal handoff from StemForge
   useEffect(() => {
@@ -152,7 +175,10 @@ export default function App() {
       if (!allowedOrigins.some(origin => event.origin.startsWith(origin))) return;
 
       if (event.data?.type === "STEM_FORGE_HANDOFF") {
-        await handleAnalysis(event.data.vocalBlob, event.data.drumBlob);
+        await handleAnalysis(event.data.vocalBlob, event.data.drumBlob, {
+          piano: event.data.pianoBlob,
+          guitar: event.data.guitarBlob,
+        });
       }
     };
 
@@ -166,7 +192,7 @@ export default function App() {
     setError(null);
 
     const formData = new FormData(e.currentTarget);
-    
+
     try {
       let vocalBlob: Blob;
       let drumBlob: Blob;
@@ -174,18 +200,18 @@ export default function App() {
       if (uploadMode === 'full') {
         const fullTrack = formData.get('file') as File;
         if (!fullTrack) throw new Error("Full track signal missing.");
-        
+
         const sepFormData = new FormData();
         sepFormData.append('file', fullTrack);
-        
+
         const sepRes = await fetch("/api/separate", {
           method: 'POST',
           body: sepFormData
         });
-        
+
         if (!sepRes.ok) throw new Error("Separation engine offline.");
         const stems = await sepRes.json();
-        
+
         // Use proxy to get blobs if needed, but assuming direct URLs work for fetch
         vocalBlob = await fetch(stems.vocals).then(r => r.blob());
         drumBlob = await fetch(stems.drums).then(r => r.blob());
@@ -197,7 +223,13 @@ export default function App() {
         drumBlob = drum;
       }
 
-      await handleAnalysis(vocalBlob, drumBlob);
+      const pianoFile = formData.get("piano") as File;
+      const guitarFile = formData.get("guitar") as File;
+
+      await handleAnalysis(vocalBlob, drumBlob, {
+        piano: pianoFile?.size ? pianoFile : null,
+        guitar: guitarFile?.size ? guitarFile : null,
+      });
     } catch (err: any) {
       setError(err.message || "Manual signal processing failed.");
     } finally {
@@ -217,7 +249,7 @@ export default function App() {
         </div>
         <div className="flex items-center gap-4">
           <div className="flex items-center gap-3">
-             <button 
+             <button
                 onClick={() => setShowHistory(!showHistory)}
                 className={cn(
                   "px-3 py-1.5 border border-line rounded flex items-center gap-2 mono text-[9px] uppercase font-bold transition-all",
@@ -232,7 +264,7 @@ export default function App() {
                 PROJECT: <span className="text-text-main">SIGNAL_STREAM_{new Date().getTime().toString().slice(-4)}.WAV</span> | ORIGIN: <span className="text-success font-bold">VERIFIED</span>
              </div>
           </div>
-          <button 
+          <button
             onClick={() => { setResult(null); setError(null); }}
             className="p-1.5 hover:bg-white/5 rounded text-text-dim transition-colors"
           >
@@ -244,7 +276,7 @@ export default function App() {
       {/* History Slide-over */}
       <AnimatePresence>
         {showHistory && (
-          <motion.div 
+          <motion.div
             initial={{ x: '100%' }}
             animate={{ x: 0 }}
             exit={{ x: '100%' }}
@@ -268,7 +300,7 @@ export default function App() {
                 </div>
               ) : (
                 history.map((record, i) => (
-                  <button 
+                  <button
                     key={i}
                     onClick={() => { setResult(record.result); setShowHistory(false); }}
                     className="w-full text-left p-3 border border-line bg-bg/50 hover:bg-accent/5 hover:border-accent/40 transition-all group relative overflow-hidden"
@@ -286,7 +318,7 @@ export default function App() {
                     {/* Quick Playback Controls */}
                     {record.urls && (
                       <div className="flex gap-2 mt-3 pt-3 border-t border-white/5">
-                        <button 
+                        <button
                           onClick={(e) => {
                             e.stopPropagation();
                             const audio = new Audio(record.urls.vocal);
@@ -296,7 +328,7 @@ export default function App() {
                         >
                           <Mic2 size={10} /> Vocal
                         </button>
-                        <button 
+                        <button
                           onClick={(e) => {
                             e.stopPropagation();
                             const audio = new Audio(record.urls.drum);
@@ -312,11 +344,11 @@ export default function App() {
                 ))
               )}
             </div>
-            
+
             {/* Pagination HUD (Bolt Style) */}
             {history.length > 0 && (
               <div className="pt-4 border-t border-line flex justify-between items-center bg-panel-bg/80 backdrop-blur sticky bottom-0">
-                <button 
+                <button
                   disabled={historyPage === 1}
                   onClick={() => setHistoryPage(p => Math.max(1, p - 1))}
                   className="px-3 py-1 border border-line mono text-[9px] uppercase hover:bg-accent/10 disabled:opacity-20 transition-all font-bold"
@@ -324,7 +356,7 @@ export default function App() {
                   Prev
                 </button>
                 <span className="mono text-[9px] text-accent font-bold uppercase tracking-widest">Index Page {historyPage}</span>
-                <button 
+                <button
                   onClick={() => setHistoryPage(p => p + 1)}
                   className="px-3 py-1 border border-line mono text-[9px] uppercase hover:bg-accent/10 transition-all font-bold"
                 >
@@ -345,7 +377,7 @@ export default function App() {
           <div className="flex-1 flex flex-col items-center justify-center p-6 bg-bg">
             <AnimatePresence mode="wait">
               {loading ? (
-                <motion.div 
+                <motion.div
                   initial={{ opacity: 0, scale: 0.95 }}
                   animate={{ opacity: 1, scale: 1 }}
                   exit={{ opacity: 0, scale: 1.05 }}
@@ -353,7 +385,7 @@ export default function App() {
                 >
                   <div className="relative">
                     <Loader2 className="w-12 h-12 text-accent animate-spin" />
-                    <motion.div 
+                    <motion.div
                       animate={{ scale: [1, 1.2, 1], opacity: [0.1, 0.2, 0.1] }}
                       transition={{ duration: 2, repeat: Infinity }}
                       className="absolute inset-0 bg-accent blur-3xl rounded-full"
@@ -367,7 +399,7 @@ export default function App() {
                   </div>
                 </motion.div>
               ) : (
-                <motion.div 
+                <motion.div
                   initial={{ opacity: 0, y: 10 }}
                   animate={{ opacity: 1, y: 0 }}
                   className="w-full max-w-xl flex flex-col gap-8"
@@ -379,7 +411,7 @@ export default function App() {
 
                    <div className="flex justify-center mb-2">
                      <div className="bg-panel-bg border border-line rounded-lg p-1 flex gap-1">
-                        <button 
+                        <button
                           onClick={() => setUploadMode('stems')}
                           className={cn(
                             "px-4 py-1.5 rounded text-[10px] mono uppercase font-bold transition-all",
@@ -388,7 +420,7 @@ export default function App() {
                         >
                           Stem Pair
                         </button>
-                        <button 
+                        <button
                           onClick={() => setUploadMode('full')}
                           className={cn(
                             "px-4 py-1.5 rounded text-[10px] mono uppercase font-bold transition-all",
@@ -405,20 +437,38 @@ export default function App() {
                         <div className="grid grid-cols-2 gap-4">
                           <div className="space-y-2">
                             <label className="text-[10px] mono uppercase tracking-widest text-text-dim">Vocal Stem</label>
-                            <input 
+                            <input
                               name="vocal"
-                              type="file" 
+                              type="file"
                               accept="audio/*"
                               className="w-full text-xs mono file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-[10px] file:mono file:uppercase file:font-semibold file:bg-vocal/10 file:text-vocal hover:file:bg-vocal/20 transition-colors cursor-pointer"
                             />
                           </div>
                           <div className="space-y-2">
                             <label className="text-[10px] mono uppercase tracking-widest text-text-dim">Drum Stem</label>
-                            <input 
+                            <input
                               name="drum"
-                              type="file" 
+                              type="file"
                               accept="audio/*"
                               className="w-full text-xs mono file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-[10px] file:mono file:uppercase file:font-semibold file:bg-drums/10 file:text-drums hover:file:bg-drums/20 transition-colors cursor-pointer"
+                            />
+                          </div>
+                          <div className="space-y-2">
+                            <label className="text-[10px] mono uppercase tracking-widest text-text-dim">Piano Stem <span className="text-text-dim/60">(Optional MIDI)</span></label>
+                            <input
+                              name="piano"
+                              type="file"
+                              accept="audio/*"
+                              className="w-full text-xs mono file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-[10px] file:mono file:uppercase file:font-semibold file:bg-accent/10 file:text-accent hover:file:bg-accent/20 transition-colors cursor-pointer"
+                            />
+                          </div>
+                          <div className="space-y-2">
+                            <label className="text-[10px] mono uppercase tracking-widest text-text-dim">Guitar Stem <span className="text-text-dim/60">(Optional MIDI)</span></label>
+                            <input
+                              name="guitar"
+                              type="file"
+                              accept="audio/*"
+                              className="w-full text-xs mono file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-[10px] file:mono file:uppercase file:font-semibold file:bg-success/10 file:text-success hover:file:bg-success/20 transition-colors cursor-pointer"
                             />
                           </div>
                         </div>
@@ -426,14 +476,14 @@ export default function App() {
                         <div className="space-y-2">
                            <label className="text-[10px] mono uppercase tracking-widest text-text-dim">Full Mixed Track</label>
                            <div className="relative group">
-                              <input 
+                              <input
                                 name="file"
-                                type="file" 
+                                type="file"
                                 accept="audio/*"
                                 className="hidden"
                                 id="full-mix-upload"
                               />
-                              <label 
+                              <label
                                 htmlFor="full-mix-upload"
                                 className="w-full border-2 border-dashed border-line rounded-xl p-10 flex flex-col items-center justify-center gap-4 hover:border-accent hover:bg-accent/5 transition-all cursor-pointer"
                               >
@@ -447,7 +497,7 @@ export default function App() {
                         </div>
                       )}
 
-                      <button 
+                      <button
                         type="submit"
                         className="w-full py-3 bg-white text-black font-bold mono uppercase text-xs tracking-widest rounded-xl hover:bg-accent hover:text-white transition-all duration-300"
                       >
@@ -475,7 +525,7 @@ export default function App() {
           </div>
         ) : (
           <div className="flex-1 grid grid-cols-1 lg:grid-cols-[260px_1fr_260px] h-full overflow-hidden">
-             <motion.div 
+             <motion.div
                initial={{ x: -20, opacity: 0 }}
                animate={{ x: 0, opacity: 1 }}
                transition={{ duration: 0.5, delay: 0.1 }}
@@ -484,15 +534,75 @@ export default function App() {
                <VocalPanel data={result.vocal} />
              </motion.div>
 
-             <motion.div 
+             <motion.div
                initial={{ y: 20, opacity: 0 }}
                animate={{ y: 0, opacity: 1 }}
                transition={{ duration: 0.5, delay: 0 }}
+               className="min-h-0 overflow-y-auto"
              >
                <InterplayPanel data={result.interplay} analysis={result} />
+               <div className="border-t border-line bg-bg/60 p-5">
+                 <div className="mb-4 flex items-center justify-between gap-3">
+                   <div>
+                     <h3 className="mono text-xs font-bold uppercase tracking-widest text-accent">Melodic MIDI Conversion</h3>
+                     <p className="text-[10px] text-text-dim mono mt-1">Convert piano or guitar stems using the session tempo map.</p>
+                   </div>
+                   <Music className="w-4 h-4 text-accent" />
+                 </div>
+                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                   {([
+                     { key: "piano" as const, label: "Piano", icon: Piano, color: "accent" },
+                     { key: "guitar" as const, label: "Guitar", icon: Guitar, color: "success" },
+                   ]).map(({ key, label, icon: Icon, color }) => {
+                     const hasStem = Boolean(sessionStems[key]);
+                     const isActive = midiStatus?.instrument === key && midiStatus.state === "converting";
+                     return (
+                       <div key={key} className="border border-line bg-panel-bg rounded-xl p-4 space-y-3">
+                         <div className="flex items-center justify-between">
+                           <div className="flex items-center gap-2">
+                             <Icon className={cn("w-4 h-4", color === "accent" ? "text-accent" : "text-success")} />
+                             <span className="mono text-[10px] uppercase font-bold">{label} to MIDI</span>
+                           </div>
+                           <span className={cn("mono text-[8px] uppercase", hasStem ? "text-success" : "text-text-dim")}>{hasStem ? "Stem Ready" : "Needs Stem"}</span>
+                         </div>
+                         {!hasStem && (
+                           <input
+                             type="file"
+                             accept="audio/*"
+                             onChange={(event) => {
+                               const file = event.currentTarget.files?.[0] || null;
+                               setSessionStems(prev => ({ ...prev, [key]: file }));
+                             }}
+                             className="w-full text-[10px] mono file:mr-3 file:py-1.5 file:px-3 file:rounded-full file:border-0 file:text-[9px] file:mono file:uppercase file:font-semibold file:bg-white/10 file:text-text-main hover:file:bg-white/20 transition-colors cursor-pointer"
+                           />
+                         )}
+                         <button
+                           disabled={!hasStem || isActive}
+                           onClick={() => convertStemToMidi(key, sessionStems[key])}
+                           className={cn(
+                             "w-full py-2 rounded text-[10px] mono uppercase font-bold transition-all flex items-center justify-center gap-2",
+                             hasStem ? (color === "accent" ? "bg-accent text-white hover:bg-accent/90" : "bg-success text-bg hover:bg-success/90") : "bg-line text-text-dim cursor-not-allowed"
+                           )}
+                         >
+                           {isActive ? <Loader2 size={12} className="animate-spin" /> : <Zap size={12} />}
+                           {isActive ? "Converting" : "Export MIDI"}
+                         </button>
+                       </div>
+                     );
+                   })}
+                 </div>
+                 {midiStatus && midiStatus.instrument !== "drum" && (
+                   <div className={cn(
+                     "mt-3 p-3 border rounded-lg text-[10px] mono uppercase",
+                     midiStatus.state === "error" ? "border-red-500/20 bg-red-500/10 text-red-500" : "border-accent/20 bg-accent/10 text-accent"
+                   )}>
+                     {midiStatus.message}
+                   </div>
+                 )}
+               </div>
              </motion.div>
 
-             <motion.div 
+             <motion.div
                initial={{ x: 20, opacity: 0 }}
                animate={{ x: 0, opacity: 1 }}
                transition={{ duration: 0.5, delay: 0.1 }}

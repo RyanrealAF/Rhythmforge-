@@ -10,9 +10,30 @@ type Bindings = {
   R2_SECRET_ACCESS_KEY: string;
   CLOUDFLARE_KV_NAMESPACE_ID: any; // KV Namespace binding
   GEMINI_API_KEY: string;
+  DRUM_MIDI_ENDPOINT?: string;
+  PIANO_MIDI_ENDPOINT?: string;
+  GUITAR_MIDI_ENDPOINT?: string;
 };
 
 const app = new Hono<{ Bindings: Bindings }>().basePath('/api');
+
+type MidiInstrument = 'drum' | 'piano' | 'guitar';
+
+const MIDI_ENGINE_ENDPOINTS: Record<MidiInstrument, string> = {
+  drum: 'https://ryanrealaf-drumforge.hf.space/transcribe',
+  piano: 'https://ryanrealaf-pianoforge.hf.space/transcribe',
+  guitar: 'https://ryanrealaf-guitarforge.hf.space/transcribe',
+};
+
+const getMidiEndpoint = (env: Bindings, instrument: MidiInstrument) => {
+  const overrideKey = `${instrument.toUpperCase()}_MIDI_ENDPOINT` as keyof Bindings;
+  return (env[overrideKey] as string | undefined) || MIDI_ENGINE_ENDPOINTS[instrument];
+};
+
+const parseMidiInstrument = (value?: string): MidiInstrument | null => {
+  if (value === 'drum' || value === 'piano' || value === 'guitar') return value;
+  return null;
+};
 
 // Setup R2 Client (Standard AWS SDK works in Workers)
 const getR2Client = (env: Bindings) => new S3Client({
@@ -193,9 +214,20 @@ app.post('/analyze/vocal', async (c) => {
   return c.json(await resp.json(), resp.status as any);
 });
 
+app.post('/transcribe/:instrument', async (c) => {
+  const instrument = parseMidiInstrument(c.req.param('instrument'));
+  if (!instrument) return c.json({ error: 'Unsupported MIDI instrument' }, 400);
+
+  const formData = await c.req.formData();
+  formData.set('instrument', instrument);
+  const resp = await forwardToHub(getMidiEndpoint(c.env, instrument), formData);
+  return c.json(await resp.json(), resp.status as any);
+});
+
 app.post('/transcribe', async (c) => {
   const formData = await c.req.formData();
-  const resp = await forwardToHub("https://ryanrealaf-drumforge.hf.space/transcribe", formData);
+  formData.set('instrument', 'drum');
+  const resp = await forwardToHub(getMidiEndpoint(c.env, 'drum'), formData);
   return c.json(await resp.json(), resp.status as any);
 });
 
